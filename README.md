@@ -127,3 +127,18 @@ To interact with it visually from your own browser:
 
 If your Codex surface has an embedded browser preview enabled, use that preview URL there.
 If not, use the forwarded URL from the cloud environment in your normal browser.
+
+## Running Interactively in a Cloud/Codex Environment
+
+If you run this repo in a cloud workspace, the app runs **inside that remote container**.
+That means `localhost` is local to the container, not your laptop or phone.
+
+To interact with it visually from your own browser:
+
+1. Start the API and PWA (`npm run dev` and `npm run dev:pwa`).
+2. Use your cloud workspace "open port" / "preview" feature to expose port `5173`
+   (and `3000` if needed for direct API testing).
+3. Open the generated preview URL in your browser.
+
+If your Codex surface has an embedded browser preview enabled, use that preview URL there.
+If not, use the forwarded URL from the cloud environment in your normal browser.
