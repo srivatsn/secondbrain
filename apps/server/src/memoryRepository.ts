@@ -42,7 +42,12 @@ export function createMemoryRepository() {
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     },
 
-    update(id: string, changes: Partial<Pick<MemoryItem, "status" | "vault" | "title" | "notes">>): MemoryItem | undefined {
+    update(
+      id: string,
+      changes: Partial<
+        Pick<MemoryItem, "status" | "vault" | "title" | "notes" | "nextAction" | "remindAt" | "locationHint" | "links" | "confidence">
+      >
+    ): MemoryItem | undefined {
       const item = items.get(id);
       if (!item) return undefined;
 

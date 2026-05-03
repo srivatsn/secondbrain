@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import { config } from "dotenv";
 import Fastify from "fastify";
 import { z } from "zod";
-import type { CaptureRequest, CaptureResponse, MemoryItem, VaultKind } from "@secondbrain/shared";
+import type { CaptureRequest, CaptureResponse, MemoryItem, MemoryLink, VaultKind } from "@secondbrain/shared";
 import { createMemoryRepository } from "./memoryRepository.js";
 
 config();
@@ -33,7 +33,12 @@ const memoryUpdateSchema = z.object({
   status: z.enum(["inbox", "active", "waiting", "snoozed", "done", "archived"]).optional(),
   vault: z.enum(["work", "personal"]).optional(),
   title: z.string().min(1).optional(),
-  notes: z.string().optional()
+  notes: z.string().optional(),
+  nextAction: z.string().optional(),
+  remindAt: z.string().optional(),
+  locationHint: z.string().optional(),
+  links: z.array(z.object({ title: z.string(), url: z.string().url() })).optional(),
+  confidence: z.number().min(0).max(1).optional()
 });
 
 const assistantChatSchema = z.object({
@@ -103,23 +108,31 @@ server.post("/assistant/update-memory", async (request, reply) => {
     return { error: "Memory item not found" };
   }
 
-  const note = await summarizeMemoryUpdate({
+  const update = await summarizeMemoryUpdate({
     instruction,
     selectedItem,
     messages: messages ?? []
   });
-  const nextNotes = [selectedItem.notes, note].filter(Boolean).join("\n\n");
-  const item = repository.update(selectedItem.id, { notes: nextNotes });
+  const nextNotes = [selectedItem.notes, update.note].filter(Boolean).join("\n\n");
+  const item = repository.update(selectedItem.id, {
+    notes: nextNotes,
+    ...update.details
+  });
 
   return {
     item,
-    note
+    note: update.note,
+    details: update.details
   };
 });
 
 server.post("/capture", async (request, reply): Promise<CaptureResponse> => {
   const capture = captureSchema.parse(request.body) satisfies CaptureRequest;
-  const item = repository.create(inferMemoryItem(capture));
+  const baseItem = inferMemoryItem(capture);
+  const item = repository.create({
+    ...baseItem,
+    ...(await extractMemoryDetails(capture.rawText, baseItem))
+  });
   reply.code(201);
 
   return {
@@ -160,6 +173,126 @@ function inferPeople(rawText: string): string[] {
   return Array.from(matches, (match) => match[1]);
 }
 
+type ExtractedMemoryDetails = Partial<
+  Pick<MemoryItem, "nextAction" | "remindAt" | "locationHint" | "links" | "confidence" | "dueAt">
+>;
+
+async function extractMemoryDetails(rawText: string, item: Omit<MemoryItem, "id" | "createdAt" | "updatedAt">): Promise<ExtractedMemoryDetails> {
+  const local = extractMemoryDetailsLocally(rawText);
+
+  if (!process.env.OPENAI_API_KEY) return local;
+
+  try {
+    const response = await callOpenAI({
+      instructions:
+        "Extract durable structured task fields for a personal memory system. Return only JSON with optional fields: nextAction, remindAt, dueAt, locationHint, links [{title,url}], confidence. Use ISO 8601 dates. Only set remindAt when the user would plausibly want to be reminded before action is needed.",
+      input: JSON.stringify({
+        rawText,
+        item,
+        localGuess: local,
+        currentTime: new Date().toISOString()
+      })
+    });
+
+    if (!response.ok) return local;
+    const data = (await response.json()) as OpenAIResponse;
+    return normalizeExtractedDetails(parseJsonOutput<ExtractedMemoryDetails>(extractOutputText(data)), local);
+  } catch {
+    return local;
+  }
+}
+
+function extractMemoryDetailsLocally(rawText: string): ExtractedMemoryDetails {
+  const text = rawText.toLowerCase();
+  const links = extractLinks(rawText);
+  const remindAt = inferReminderTime(text);
+  const nextAction = inferNextAction(rawText, text);
+
+  return {
+    ...(nextAction ? { nextAction } : {}),
+    ...(remindAt ? { remindAt } : {}),
+    ...(links.length > 0 ? { links } : {}),
+    confidence: nextAction || remindAt || links.length > 0 ? 0.45 : 0.2
+  };
+}
+
+function normalizeExtractedDetails(details: ExtractedMemoryDetails | undefined, fallback: ExtractedMemoryDetails): ExtractedMemoryDetails {
+  if (!details) return fallback;
+
+  return {
+    nextAction: details.nextAction || fallback.nextAction,
+    remindAt: isIsoLikeDate(details.remindAt) ? details.remindAt : fallback.remindAt,
+    dueAt: isIsoLikeDate(details.dueAt) ? details.dueAt : fallback.dueAt,
+    locationHint: details.locationHint || fallback.locationHint,
+    links: normalizeLinks(details.links ?? fallback.links),
+    confidence: typeof details.confidence === "number" ? Math.max(0, Math.min(1, details.confidence)) : fallback.confidence
+  };
+}
+
+function extractLinks(rawText: string): MemoryLink[] {
+  const markdownLinks = Array.from(rawText.matchAll(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g), (match) => ({
+    title: match[1],
+    url: match[2]
+  }));
+  const plainLinks = Array.from(rawText.matchAll(/https?:\/\/[^\s)]+/g), (match) => ({
+    title: match[0],
+    url: match[0]
+  }));
+
+  return normalizeLinks([...markdownLinks, ...plainLinks]) ?? [];
+}
+
+function normalizeLinks(links: MemoryLink[] | undefined): MemoryLink[] | undefined {
+  if (!links) return undefined;
+  const valid = links.filter((link) => {
+    try {
+      return Boolean(link.title && new URL(link.url));
+    } catch {
+      return false;
+    }
+  });
+  const unique = Array.from(new Map(valid.map((link) => [link.url, link])).values());
+  return unique.length > 0 ? unique : undefined;
+}
+
+function inferReminderTime(text: string): string | undefined {
+  const now = new Date();
+  const reminder = new Date(now);
+
+  if (/\btonight|tonite|tonigh\b/.test(text)) {
+    reminder.setHours(18, 0, 0, 0);
+    if (reminder <= now) reminder.setHours(now.getHours() + 1, 0, 0, 0);
+    return reminder.toISOString();
+  }
+
+  if (/\btomorrow\b/.test(text)) {
+    reminder.setDate(reminder.getDate() + 1);
+    reminder.setHours(8, 0, 0, 0);
+    return reminder.toISOString();
+  }
+
+  if (/\btoday\b/.test(text)) {
+    reminder.setHours(now.getHours() + 2, 0, 0, 0);
+    return reminder.toISOString();
+  }
+
+  return undefined;
+}
+
+function inferNextAction(rawText: string, text: string): string | undefined {
+  if (/\b(pickup|pick up|food|dinner)\b/.test(text)) return "Check timing and route before leaving.";
+  if (/\b(ride|bike|race|event)\b/.test(text)) return "Confirm start time, route, and pack required gear.";
+  if (/\b(call|appointment)\b/.test(text)) return "Choose a time window and make the call.";
+  if (/\b(reply|email)\b/.test(text)) return "Draft and send the response.";
+
+  const title = rawText.trim().split("\n")[0];
+  return title ? `Clarify the next action for: ${title.slice(0, 80)}` : undefined;
+}
+
+function isIsoLikeDate(value: string | undefined): value is string {
+  return Boolean(value && !Number.isNaN(Date.parse(value)));
+}
+
 type BriefingPriority = "now" | "soon" | "important" | "later";
 
 interface BriefingItem {
@@ -170,6 +303,7 @@ interface BriefingItem {
   priority: BriefingPriority;
   reason: string;
   suggestedAction: string;
+  nextAction?: string;
   score: number;
   createdAt: string;
 }
@@ -178,7 +312,24 @@ interface Briefing {
   summary: string;
   generatedAt: string;
   mode: "llm" | "local";
+  upcoming: UpcomingItem[];
+  clarifications: Clarification[];
   items: BriefingItem[];
+}
+
+interface UpcomingItem {
+  id: string;
+  title: string;
+  remindAt: string;
+  nextAction?: string;
+}
+
+interface Clarification {
+  id: string;
+  itemId: string;
+  field: "nextAction" | "remindAt" | "locationHint";
+  question: string;
+  placeholder: string;
 }
 
 async function createBriefing(items: MemoryItem[]): Promise<Briefing> {
@@ -187,6 +338,8 @@ async function createBriefing(items: MemoryItem[]): Promise<Briefing> {
     generatedAt: new Date().toISOString(),
     mode: "local" as const,
     summary: summarizeBriefing(briefingItems),
+    upcoming: createUpcomingItems(items),
+    clarifications: createClarifications(items),
     items: briefingItems
   };
 
@@ -199,8 +352,65 @@ async function createBriefing(items: MemoryItem[]): Promise<Briefing> {
     generatedAt: new Date().toISOString(),
     mode: "llm",
     summary: llmBriefing.summary || fallback.summary,
+    upcoming: createUpcomingItems(items),
+    clarifications: createClarifications(items),
     items: mergeBriefingItems(briefingItems, llmBriefing.items)
   };
+}
+
+function createClarifications(items: MemoryItem[]): Clarification[] {
+  return items
+    .flatMap((item) => {
+      const clarifications: Clarification[] = [];
+      const weakNextAction = !item.nextAction || /^clarify\b/i.test(item.nextAction);
+
+      if (weakNextAction) {
+        clarifications.push({
+          id: `${item.id}:nextAction`,
+          itemId: item.id,
+          field: "nextAction",
+          question: `What is the next concrete action for "${item.title}"?`,
+          placeholder: "e.g. Text Alex, pack bike kit, book the appointment"
+        });
+      }
+
+      if (!item.remindAt && /\b(today|tonight|tomorrow|soon|deadline|due|before|appointment|ride|event|pickup|pick up)\b/i.test(`${item.title} ${item.notes ?? ""}`)) {
+        clarifications.push({
+          id: `${item.id}:remindAt`,
+          itemId: item.id,
+          field: "remindAt",
+          question: `When should I remind you about "${item.title}"?`,
+          placeholder: "e.g. tonight at 8, tomorrow 7:15am"
+        });
+      }
+
+      if (!item.locationHint && /\b(where|route|drive|pickup|pick up|appointment|ride|event|store|restaurant|meeting)\b/i.test(`${item.title} ${item.notes ?? ""}`)) {
+        clarifications.push({
+          id: `${item.id}:locationHint`,
+          itemId: item.id,
+          field: "locationHint",
+          question: `Where is "${item.title}" happening?`,
+          placeholder: "e.g. Stanwood Middle School, Costco, dentist office"
+        });
+      }
+
+      return clarifications;
+    })
+    .slice(0, 3);
+}
+
+function createUpcomingItems(items: MemoryItem[]): UpcomingItem[] {
+  return items
+    .filter((item): item is MemoryItem & { remindAt: string } => Boolean(item.remindAt))
+    .filter((item) => !Number.isNaN(Date.parse(item.remindAt)))
+    .sort((a, b) => Date.parse(a.remindAt) - Date.parse(b.remindAt))
+    .slice(0, 5)
+    .map((item) => ({
+      id: item.id,
+      title: item.title,
+      remindAt: item.remindAt,
+      nextAction: item.nextAction
+    }));
 }
 
 function scoreBriefingItem(item: MemoryItem): BriefingItem {
@@ -241,12 +451,14 @@ function scoreBriefingItem(item: MemoryItem): BriefingItem {
     priority,
     reason: reasons.length > 0 ? reasons.join(", ") : "captured for later review",
     suggestedAction: suggestAction(item, text),
+    nextAction: item.nextAction,
     score,
     createdAt: item.createdAt
   };
 }
 
 function suggestAction(item: MemoryItem, text: string): string {
+  if (item.nextAction) return item.nextAction;
   if (/\b(pickup|pick up|food|dinner)\b/.test(text)) return "Check timing and route before you leave.";
   if (/\b(call|appointment)\b/.test(text)) return "Decide the time window and make the call.";
   if (/\b(reply|email)\b/.test(text)) return "Draft or send the response.";
@@ -369,14 +581,20 @@ async function summarizeMemoryUpdate(input: {
   selectedItem: MemoryItem;
   messages: Array<{ role: "assistant" | "user"; text: string }>;
 }) {
+  const fallbackNote = `Saved note ${new Date().toLocaleString()}:\n${localMemoryUpdate(input.instruction, input.messages)}`;
+  const fallbackDetails = extractMemoryDetailsLocally(`${input.instruction}\n${input.messages.map((message) => message.text).join("\n")}`);
+
   if (!process.env.OPENAI_API_KEY) {
-    return `Saved note ${new Date().toLocaleString()}:\n${localMemoryUpdate(input.instruction, input.messages)}`;
+    return {
+      note: fallbackNote,
+      details: fallbackDetails
+    };
   }
 
   try {
     const response = await callOpenAI({
       instructions:
-        "You update a selected SecondBrain memory item. Given the user's save/update instruction, the selected item, and recent chat, extract only the durable details worth appending to the memory. Do not dump the whole chat. Preserve useful markdown links. Return only JSON: {\"note\":\"...\"}.",
+        "You update a selected SecondBrain memory item. Given the user's save/update instruction, the selected item, and recent chat, extract only durable details worth appending. Do not dump the whole chat. Preserve useful markdown links. Also extract structured fields when present. Return only JSON: {\"note\":\"...\",\"details\":{\"nextAction\":\"...\",\"remindAt\":\"ISO date\",\"dueAt\":\"ISO date\",\"locationHint\":\"...\",\"links\":[{\"title\":\"...\",\"url\":\"https://...\"}],\"confidence\":0.0}}.",
       input: JSON.stringify({
         instruction: input.instruction,
         selectedItem: input.selectedItem,
@@ -385,14 +603,25 @@ async function summarizeMemoryUpdate(input: {
       })
     });
 
-    if (!response.ok) return `Saved note ${new Date().toLocaleString()}:\n${localMemoryUpdate(input.instruction, input.messages)}`;
+    if (!response.ok) {
+      return {
+        note: fallbackNote,
+        details: fallbackDetails
+      };
+    }
 
     const data = (await response.json()) as OpenAIResponse;
-    const parsed = parseJsonOutput<{ note?: string }>(extractOutputText(data));
+    const parsed = parseJsonOutput<{ note?: string; details?: ExtractedMemoryDetails }>(extractOutputText(data));
     const note = parsed?.note?.trim() || localMemoryUpdate(input.instruction, input.messages);
-    return `Saved note ${new Date().toLocaleString()}:\n${note}`;
+    return {
+      note: `Saved note ${new Date().toLocaleString()}:\n${note}`,
+      details: normalizeExtractedDetails(parsed?.details, fallbackDetails)
+    };
   } catch {
-    return `Saved note ${new Date().toLocaleString()}:\n${localMemoryUpdate(input.instruction, input.messages)}`;
+    return {
+      note: fallbackNote,
+      details: fallbackDetails
+    };
   }
 }
 

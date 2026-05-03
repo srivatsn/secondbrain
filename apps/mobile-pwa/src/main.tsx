@@ -14,6 +14,7 @@ interface BriefingItem {
   priority: Priority;
   reason: string;
   suggestedAction: string;
+  nextAction?: string;
   score: number;
   createdAt: string;
 }
@@ -22,7 +23,24 @@ interface Briefing {
   summary: string;
   generatedAt: string;
   mode?: "llm" | "local";
+  upcoming?: UpcomingItem[];
+  clarifications?: Clarification[];
   items: BriefingItem[];
+}
+
+interface UpcomingItem {
+  id: string;
+  title: string;
+  remindAt: string;
+  nextAction?: string;
+}
+
+interface Clarification {
+  id: string;
+  itemId: string;
+  field: "nextAction" | "remindAt" | "locationHint";
+  question: string;
+  placeholder: string;
 }
 
 interface ChatMessage {
@@ -47,12 +65,7 @@ const priorityLabels: Record<Priority, string> = {
   later: "Later"
 };
 
-const starterMessages: ChatMessage[] = [
-  {
-    role: "assistant",
-    text: "Ask me what matters next, what you should do before leaving, or anything around a selected item."
-  }
-];
+const starterMessages: ChatMessage[] = [];
 
 function App() {
   const sharedText = useMemo(() => {
@@ -82,6 +95,11 @@ function App() {
   const [isEditingItem, setIsEditingItem] = useState(false);
   const [editTitle, setEditTitle] = useState("");
   const [editNotes, setEditNotes] = useState("");
+  const [editNextAction, setEditNextAction] = useState("");
+  const [editRemindAt, setEditRemindAt] = useState("");
+  const [editLocationHint, setEditLocationHint] = useState("");
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [clarificationAnswers, setClarificationAnswers] = useState<Record<string, string>>({});
 
   useEffect(() => {
     void loadIntelligence();
@@ -94,10 +112,36 @@ function App() {
   useEffect(() => {
     setEditTitle(selectedMemoryItem?.title ?? "");
     setEditNotes(selectedMemoryItem?.notes ?? "");
+    setEditNextAction(selectedMemoryItem?.nextAction ?? "");
+    setEditRemindAt(toLocalInputDateTime(selectedMemoryItem?.remindAt));
+    setEditLocationHint(selectedMemoryItem?.locationHint ?? "");
     setIsEditingItem(false);
     setQuestion("");
     setMessages(starterMessages);
   }, [selectedMemoryItem?.id]);
+
+  useEffect(() => {
+    setNotificationsEnabled(typeof Notification !== "undefined" && Notification.permission === "granted");
+  }, []);
+
+  useEffect(() => {
+    if (!notificationsEnabled || typeof Notification === "undefined") return;
+
+    const timers = (briefing.upcoming ?? [])
+      .map((item) => {
+        const delay = Date.parse(item.remindAt) - Date.now();
+        if (Number.isNaN(delay) || delay <= 0 || delay > 2147483647) return undefined;
+
+        return window.setTimeout(() => {
+          new Notification(item.title, {
+            body: item.nextAction ?? "SecondBrain reminder"
+          });
+        }, delay);
+      })
+      .filter((timer): timer is number => typeof timer === "number");
+
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [briefing.upcoming, notificationsEnabled]);
 
   async function loadIntelligence() {
     setIsLoading(true);
@@ -297,7 +341,10 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: editTitle.trim(),
-          notes: editNotes
+          notes: editNotes,
+          nextAction: editNextAction || undefined,
+          remindAt: fromLocalInputDateTime(editRemindAt),
+          locationHint: editLocationHint || undefined
         })
       });
 
@@ -313,12 +360,60 @@ function App() {
     }
   }
 
+  async function enableNotifications() {
+    if (typeof Notification === "undefined") {
+      setStatus("Notifications are not available in this browser");
+      return;
+    }
+
+    const permission = await Notification.requestPermission();
+    setNotificationsEnabled(permission === "granted");
+    setStatus(permission === "granted" ? "Notifications enabled" : "Notifications not enabled");
+  }
+
+  async function answerClarification(clarification: Clarification) {
+    const answer = clarificationAnswers[clarification.id]?.trim();
+    if (!answer) return;
+
+    setStatus("Updating memory...");
+
+    try {
+      const response = await fetch(`${apiUrl}/memory/${clarification.itemId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          [clarification.field]:
+            clarification.field === "remindAt" ? parseNaturalReminder(answer) ?? answer : answer
+        })
+      });
+
+      if (!response.ok) throw new Error("Clarification save failed");
+      const updated = (await response.json()) as MemoryItem;
+      setItems((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+      setClarificationAnswers((current) => {
+        const next = { ...current };
+        delete next[clarification.id];
+        return next;
+      });
+      setSelectedItemId(updated.id);
+      setStatus("Memory updated");
+      await loadIntelligence();
+    } catch {
+      setStatus("Could not save answer");
+    }
+  }
+
   return (
     <main className="shell">
       <section className="app-header">
         <div className="brand-block">
-          <p className="eyebrow">SecondBrain</p>
-          <h1>Capture now. Get briefed.</h1>
+          <div className="brand-mark" aria-hidden="true">
+            SB
+          </div>
+          <div>
+            <p className="app-name">SecondBrain</p>
+            <h1>Inbox</h1>
+          </div>
         </div>
 
         <div className="view-tabs" aria-label="View">
@@ -333,6 +428,13 @@ function App() {
 
       <div className="workspace">
         <section className={view === "capture" ? "capture-panel active-view" : "capture-panel"} aria-label="Capture">
+          <div className="panel-heading">
+            <div>
+              <p className="eyebrow">Capture</p>
+              <h2>New memory</h2>
+            </div>
+          </div>
+
           <div className="segmented" aria-label="Vault">
             <button className={vault === "personal" ? "active" : ""} onClick={() => setVault("personal")}>
               Personal
@@ -375,6 +477,62 @@ function App() {
             <p className="empty-state">Nothing waiting.</p>
           ) : (
             <div className="briefing-stack">
+              {briefing.clarifications && briefing.clarifications.length > 0 ? (
+                <section className="clarification-strip" aria-label="Clarifications">
+                  <div>
+                    <p className="eyebrow">Needs Your Input</p>
+                    <h3>Quick clarifications</h3>
+                  </div>
+                  <div className="clarification-list">
+                    {briefing.clarifications.map((clarification) => (
+                      <div key={clarification.id} className="clarification-card">
+                        <p>{clarification.question}</p>
+                        <div className="clarification-answer">
+                          <input
+                            aria-label={clarification.question}
+                            placeholder={clarification.placeholder}
+                            value={clarificationAnswers[clarification.id] ?? ""}
+                            onChange={(event) =>
+                              setClarificationAnswers((current) => ({
+                                ...current,
+                                [clarification.id]: event.target.value
+                              }))
+                            }
+                          />
+                          <button
+                            className="primary"
+                            onClick={() => answerClarification(clarification)}
+                            disabled={!clarificationAnswers[clarification.id]?.trim()}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
+
+              {briefing.upcoming && briefing.upcoming.length > 0 ? (
+                <section className="upcoming-strip" aria-label="Upcoming reminders">
+                  <div className="upcoming-heading">
+                    <h3>Upcoming</h3>
+                    <button className="inline-action" onClick={enableNotifications} disabled={notificationsEnabled}>
+                      {notificationsEnabled ? "Notifications on" : "Enable notifications"}
+                    </button>
+                  </div>
+                  <ul>
+                    {briefing.upcoming.map((item) => (
+                      <li key={item.id}>
+                        <strong>{dateFormatter.format(new Date(item.remindAt))}</strong>
+                        <span>{item.title}</span>
+                        {item.nextAction ? <em>{item.nextAction}</em> : null}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+
               {(Object.keys(priorityLabels) as Priority[]).map((priority) =>
                 groupedItems[priority].length > 0 ? (
                   <section key={priority} className="priority-group">
@@ -392,6 +550,7 @@ function App() {
                               <span className={item.vault === "work" ? "vault work" : "vault"}>{item.vault}</span>
                             </div>
                             <p className="secretary-note">{item.reason}. {item.suggestedAction}</p>
+                            {item.nextAction ? <p className="structured-line">Next: {item.nextAction}</p> : null}
                             <span className="timestamp">{dateFormatter.format(new Date(item.createdAt))}</span>
                           </div>
 
@@ -452,6 +611,24 @@ function App() {
                     value={editTitle}
                     onChange={(event) => setEditTitle(event.target.value)}
                   />
+                  <input
+                    aria-label="Next action"
+                    placeholder="Next action"
+                    value={editNextAction}
+                    onChange={(event) => setEditNextAction(event.target.value)}
+                  />
+                  <input
+                    aria-label="Reminder time"
+                    type="datetime-local"
+                    value={editRemindAt}
+                    onChange={(event) => setEditRemindAt(event.target.value)}
+                  />
+                  <input
+                    aria-label="Location hint"
+                    placeholder="Location hint"
+                    value={editLocationHint}
+                    onChange={(event) => setEditLocationHint(event.target.value)}
+                  />
                   <textarea
                     aria-label="Memory notes markdown"
                     value={editNotes}
@@ -468,6 +645,24 @@ function App() {
                 </div>
               ) : (
                 <div className="memory-preview">
+                  {selectedMemoryItem.nextAction ? <p><strong>Next:</strong> {selectedMemoryItem.nextAction}</p> : null}
+                  {selectedMemoryItem.remindAt ? (
+                    <p><strong>Remind:</strong> {dateFormatter.format(new Date(selectedMemoryItem.remindAt))}</p>
+                  ) : null}
+                  {selectedMemoryItem.locationHint ? <p><strong>Where:</strong> {selectedMemoryItem.locationHint}</p> : null}
+                  {selectedMemoryItem.links && selectedMemoryItem.links.length > 0 ? (
+                    <p>
+                      <strong>Links:</strong>{" "}
+                      {selectedMemoryItem.links.map((link, index) => (
+                        <React.Fragment key={link.url}>
+                          {index > 0 ? ", " : ""}
+                          <a href={link.url} target="_blank" rel="noreferrer">
+                            {link.title}
+                          </a>
+                        </React.Fragment>
+                      ))}
+                    </p>
+                  ) : null}
                   <MarkdownText text={selectedMemoryItem.notes || "No notes yet."} />
                 </div>
               )}
@@ -558,6 +753,45 @@ function parseMarkdownLinks(text: string): Array<string | { label: string; href:
 
 function isMemoryUpdateRequest(text: string) {
   return /\b(update|save|remember|persist|add)\b/i.test(text) && /\b(item|memory|note|this|that)\b/i.test(text);
+}
+
+function toLocalInputDateTime(value: string | undefined) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const offsetMs = date.getTimezoneOffset() * 60000;
+  return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
+}
+
+function fromLocalInputDateTime(value: string) {
+  if (!value) return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+function parseNaturalReminder(value: string) {
+  const normalized = value.trim().toLowerCase();
+  const now = new Date();
+  const date = new Date(now);
+  const time = normalized.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/);
+
+  if (normalized.includes("tomorrow")) date.setDate(date.getDate() + 1);
+  if (normalized.includes("tonight")) date.setHours(20, 0, 0, 0);
+  else if (time) {
+    let hour = Number(time[1]);
+    const minute = Number(time[2] ?? 0);
+    const meridian = time[3];
+    if (meridian === "pm" && hour < 12) hour += 12;
+    if (meridian === "am" && hour === 12) hour = 0;
+    date.setHours(hour, minute, 0, 0);
+  } else if (normalized.includes("tomorrow")) {
+    date.setHours(8, 0, 0, 0);
+  } else {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+  }
+
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
 createRoot(document.getElementById("root")!).render(<App />);

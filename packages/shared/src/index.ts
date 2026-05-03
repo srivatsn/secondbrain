@@ -52,6 +52,11 @@ export interface SourceRef {
   deviceId?: string;
 }
 
+export interface MemoryLink {
+  title: string;
+  url: string;
+}
+
 export interface MemoryItem {
   id: string;
   vault: VaultKind;
@@ -59,11 +64,16 @@ export interface MemoryItem {
   status: MemoryItemStatus;
   title: string;
   notes?: string;
+  nextAction?: string;
   source?: SourceRef;
   people: string[];
   project?: string;
   tags: string[];
   dueAt?: string;
+  remindAt?: string;
+  locationHint?: string;
+  links?: MemoryLink[];
+  confidence?: number;
   snoozedUntil?: string;
   contextTriggers: ContextTrigger[];
   createdAt: string;
@@ -85,4 +95,3 @@ export interface CaptureResponse {
     triggers: boolean;
   };
 }
-
